@@ -7,7 +7,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from starlette.datastructures import Headers
 
-from app.api.v1 import auth
+from app.api.v1 import auth, repos
 from app.core import rate_limit
 from app.core.config import settings
 from app.core.rate_limit import Limit, SlidingWindowStore
@@ -196,6 +196,14 @@ class GuardTest(unittest.TestCase):
             with self.assertRaises(HTTPException):
                 guard(form_data=SimpleNamespace(username=None))
 
+    def test_user_guard_separates_accounts(self):
+        guard = rate_limit.limit_by_user(Limit("user", 1, 60), store=self.store)
+        with mock.patch.object(settings, "RATE_LIMIT_ENABLED", True):
+            guard(SimpleNamespace(id="user-a"))
+            guard(SimpleNamespace(id="user-b"))
+            with self.assertRaises(HTTPException):
+                guard(SimpleNamespace(id="user-a"))
+
 
 class AuthRouteWiringTest(unittest.TestCase):
     def test_register_is_ip_limited(self):
@@ -217,6 +225,31 @@ class AuthRouteWiringTest(unittest.TestCase):
             auth._refresh_ip_guard,
         ):
             self.assertNotIn(guard, _dependencies(auth.get_current_user_profile))
+
+
+class RepositoryRouteWiringTest(unittest.TestCase):
+    def test_new_import_is_user_limited(self):
+        self.assertIn(
+            repos._ingest_user_guard, _dependencies(repos.create_repository)
+        )
+
+    def test_reprocess_is_embedding_limited(self):
+        self.assertIn(
+            repos._embedding_user_guard, _dependencies(repos.reprocess_repository)
+        )
+
+    def test_read_only_repository_routes_are_not_limited(self):
+        for route in (
+            repos.get_user_repositories,
+            repos.get_repository,
+            repos.get_repository_structure,
+            repos.get_repository_diagrams,
+            repos.get_repository_call_graph,
+            repos.get_repository_call_graph_summary,
+        ):
+            deps = _dependencies(route)
+            self.assertNotIn(repos._ingest_user_guard, deps)
+            self.assertNotIn(repos._embedding_user_guard, deps)
 
 
 class _EmptyQuery:

@@ -11,6 +11,8 @@ from app.models.call_edge import CallEdge
 from app.models.file import File
 from app.models.repository import Repository, RepoStatus
 from app.models.repo_manifest import RepoManifest
+from app.core import rate_limit
+from app.core.config import settings
 from app.schemas.repository import (
     CallGraphResponse,
     CallGraphSummaryResponse,
@@ -37,6 +39,24 @@ from app.services.github_service import (
 from app.services.call_graph_service import RESOLUTION_UNRESOLVED
 
 router = APIRouter()
+
+# Resource-heavy routes are budgeted per account so one user cannot queue
+# unbounded clones and embedding API calls. Scopes keep imports and re-embeds
+# in separate buckets.
+_ingest_user_guard = rate_limit.limit_by_user(
+    rate_limit.Limit(
+        "repo-ingest-user",
+        settings.INGEST_USER_LIMIT,
+        settings.INGEST_USER_WINDOW_SECONDS,
+    )
+)
+_embedding_user_guard = rate_limit.limit_by_user(
+    rate_limit.Limit(
+        "repo-embedding-user",
+        settings.EMBEDDING_USER_LIMIT,
+        settings.EMBEDDING_USER_WINDOW_SECONDS,
+    )
+)
 
 
 def _language_breakdown(db: Session, repo_id: str) -> dict:
@@ -96,7 +116,8 @@ def create_repository(
     repo_in: RepositoryCreate,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
+    _rate_limit: None = Depends(_ingest_user_guard),
 ):
     """Submit a GitHub URL to be tracked and cloned."""
     url_str = str(repo_in.github_url).rstrip("/")
@@ -125,7 +146,8 @@ def create_repository(
     db.commit()
     db.refresh(db_repo)
 
-    background_tasks.add_task(process_repository_background_task, str(db_repo.id), db)
+    # The background task opens its own DB session; do not pass a request-scoped session.
+    background_tasks.add_task(process_repository_background_task, str(db_repo.id))
     return _serialize_repository(db_repo, db)
 
 
@@ -416,7 +438,8 @@ def reprocess_repository(
     repo_id: str,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
+    _rate_limit: None = Depends(_embedding_user_guard),
 ):
     """Re-trigger the processing and embedding for a repository."""
     repo = _get_owned_repository(repo_id, db, current_user)
@@ -427,5 +450,6 @@ def reprocess_repository(
     repo.embedded_count = 0
     db.commit()
 
-    background_tasks.add_task(process_repository_background_task, str(repo.id), db)
+    # The background task opens its own DB session; do not pass a request-scoped session.
+    background_tasks.add_task(process_repository_background_task, str(repo.id))
     return _serialize_repository(repo, db)

@@ -46,6 +46,15 @@ class Settings(BaseSettings):
     # Refresh is called automatically, so the budget is generous.
     REFRESH_IP_LIMIT: int = 60
     REFRESH_IP_WINDOW_SECONDS: int = 3600
+    # Expensive background work is budgeted per account, not per address: the
+    # cost (clone + parse + embedding API calls) follows the account, and
+    # several users can legitimately share one NAT address.
+    # New repository imports: clone, parse, embed, manifest, call graph.
+    INGEST_USER_LIMIT: int = 5
+    INGEST_USER_WINDOW_SECONDS: int = 3600
+    # Reprocess/re-embed: same pipeline for an existing repository.
+    EMBEDDING_USER_LIMIT: int = 10
+    EMBEDDING_USER_WINDOW_SECONDS: int = 3600
 
     # Header that carries the true client address when a proxy fronts the app.
     # On Render all traffic arrives through Cloudflare, which sets

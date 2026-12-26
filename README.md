@@ -40,7 +40,7 @@ Paste a repository URL, and RepoLexicon shallow-clones it, parses the source, in
 - **Honest parse states** — a file is reported as structurally parsed only when its grammar was available and parsing succeeded; otherwise it is chunked as raw text and labelled accordingly.
 - **Practical file filtering** — respects `.gitignore` and skips lockfiles, build output, binaries, minified assets, and oversized files.
 - **Multi-user auth** — JWT access tokens with an HttpOnly refresh cookie; repositories and chat history are scoped per user.
-- **Auth rate limiting** — in-process sliding-window limits on login, registration, and refresh.
+- **Rate limiting** — in-process sliding-window limits on login, registration, refresh, repository imports, and reprocess/embedding jobs.
 
 ---
 
@@ -271,6 +271,12 @@ All backend settings live in `backend/.env` and are read by `backend/app/core/co
 | `REGISTER_IP_WINDOW_SECONDS` | `3600` | Registration window |
 | `REFRESH_IP_LIMIT` | `60` | Refreshes per IP per window |
 | `REFRESH_IP_WINDOW_SECONDS` | `3600` | Refresh window |
+| `INGEST_USER_LIMIT` | `5` | New repository imports per account per window (clone + parse + embed) |
+| `INGEST_USER_WINDOW_SECONDS` | `3600` | Import window |
+| `EMBEDDING_USER_LIMIT` | `10` | Reprocess/re-embed jobs per account per window |
+| `EMBEDDING_USER_WINDOW_SECONDS` | `3600` | Reprocess window |
+
+> Import and reprocess budgets are per account, not per IP, because their cost (clone, parse, embedding API calls) follows the account and several users can share one NAT address. Both return `429` with `Retry-After` before any background work is queued.
 
 > The limiter stores counters in one process's memory. Running multiple workers or instances multiplies the effective budget; move the store to Redis before scaling out.
 

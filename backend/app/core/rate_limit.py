@@ -1,5 +1,5 @@
 """
-In-process rate limiting for the authentication endpoints.
+In-process rate limiting for authentication and resource-heavy endpoints.
 
 Why a small in-repo limiter rather than a library:
 
@@ -7,6 +7,9 @@ Why a small in-repo limiter rather than a library:
   lives in the form body. A limiter whose key function only sees the request
   cannot key the login by account, and that per-account limit is the one that
   actually stops credential stuffing (many IPs, one account).
+* Expensive work (repository imports and reprocess/re-embedding jobs) is keyed
+  by authenticated user, so one account cannot queue an unbounded number of
+  clones and embedding API calls.
 * The store is a per-process sliding-window log. That is correct for a single
   instance and deliberately swappable: running more than one worker or replica
   gives each process its own counters, so the store must be moved to something
@@ -15,7 +18,8 @@ Why a small in-repo limiter rather than a library:
 Limits are enforced as a dependency, which runs *before* the route body. An
 over-budget login therefore never reaches ``bcrypt.checkpw`` - the expensive,
 deliberately-slow step that would otherwise make the login route a cheap CPU
-denial-of-service target.
+denial-of-service target - and an over-budget import never queues a clone or
+embedding job.
 """
 
 from __future__ import annotations
@@ -23,12 +27,15 @@ from __future__ import annotations
 import threading
 import time
 from collections import OrderedDict, deque
-from typing import Callable, Deque, Dict, NamedTuple, Optional
+from typing import TYPE_CHECKING, Callable, Deque, Dict, NamedTuple, Optional
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordRequestForm
 
 from app.core.config import settings
+
+if TYPE_CHECKING:
+    from app.models.user import User
 
 
 class Limit(NamedTuple):
@@ -176,5 +183,28 @@ def limit_by_account(
     def dependency(form_data: OAuth2PasswordRequestForm = Depends()) -> None:
         account = (form_data.username or "").strip().lower() or "anonymous"
         _enforce(target, f"account:{account}", limits)
+
+    return dependency
+
+
+def limit_by_user(
+    *limits: Limit, store: Optional[SlidingWindowStore] = None
+) -> Callable:
+    """
+    Dependency factory: throttle expensive work by authenticated account.
+
+    Ingestion and embedding cost follows the account rather than the client
+    address, and many users can share one NAT address, so per-user is the right
+    key here. Depends on ``get_current_user``; FastAPI caches that dependency
+    within the request, so the route's own auth lookup is not repeated.
+    """
+    target = store or _store
+
+    # Imported here rather than at module scope: the limiter is a core utility
+    # and must not pull the API/auth layer into every module that imports it.
+    from app.api.deps import get_current_user
+
+    def dependency(current_user: "User" = Depends(get_current_user)) -> None:
+        _enforce(target, f"user:{current_user.id}", limits)
 
     return dependency

@@ -8,6 +8,7 @@ import git
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.db.session import SessionLocal
 from app.models.repository import Repository, RepoStatus
 from app.services.embedding_service import (
     delete_repository_collection,
@@ -53,129 +54,139 @@ def cleanup_repository_artifacts(repo: Repository) -> None:
             logger.info("Removed checkout %s", local_path)
 
 
-def process_repository_background_task(repo_id: str, db: Session):
+def process_repository_background_task(repo_id: str, db: Session | None = None):
     """
     Clones the repo, indexes it, and records honest progress/failure state.
+
+    Runs as a FastAPI BackgroundTask, so it must own its DB session. A request-
+    scoped session passed from the route may be closed before/while this runs.
+    The optional `db` argument is kept for backwards-compatible/test callers.
     """
-    repo = db.query(Repository).filter(Repository.id == repo_id).first()
-    if not repo:
-        logger.warning("Background task for unknown repository %s", repo_id)
-        return
-
-    full_name = repo.full_name
-
+    owns_session = db is None
+    db = db or SessionLocal()
     try:
-        repo.status = RepoStatus.CLONING
-        repo.error_message = None
-        repo.chunk_count = 0
-        repo.embedded_count = 0
-        db.commit()
+        repo = db.query(Repository).filter(Repository.id == repo_id).first()
+        if not repo:
+            logger.warning("Background task for unknown repository %s", repo_id)
+            return
 
-        # 1. Prepare local storage path
-        local_path = Path(settings.REPO_STORAGE_DIR) / str(repo.id)
-        local_path.parent.mkdir(parents=True, exist_ok=True)
-        if local_path.exists():
-            shutil.rmtree(local_path, ignore_errors=True)
+        full_name = repo.full_name
 
-        # 2. Clone the repository. depth=1 is a shallow clone: we only ever
-        #    need the latest snapshot of the code.
-        logger.info("Cloning %s into %s", repo.github_url, local_path)
-        cloned_repo = git.Repo.clone_from(repo.github_url, str(local_path), depth=1)
-
-        # 3. Extract metadata (an empty repository has no active branch)
         try:
-            default_branch = cloned_repo.active_branch.name
-        except TypeError:
-            default_branch = None
-
-        repo.local_path = str(local_path)
-        repo.default_branch = default_branch
-        db.commit()
-
-        # 4. Parse and chunk the files
-        repo.status = RepoStatus.PROCESSING
-        db.commit()
-        file_result = process_repository_files(str(repo.id), db)
-        if file_result.chunks == 0 and file_result.manifest_only_files == 0:
-            raise ValueError(
-                f"No indexable code found in {full_name} "
-                f"({file_result.files} files kept, {len(file_result.errors)} skipped)."
-            )
-
-        # 5. Generate embeddings. A docs/config-only repository has no chunks by
-        #    design; its manifest is the whole representation, so there is
-        #    nothing to embed and the embedding step is skipped rather than
-        #    reported as a failure.
-        if file_result.chunks == 0:
+            repo.status = RepoStatus.CLONING
+            repo.error_message = None
+            repo.chunk_count = 0
             repo.embedded_count = 0
-            repo.status = RepoStatus.COMPLETED
             db.commit()
-            logger.info(
-                "%s: no embeddable chunks (%d manifest-only files); "
-                "completing with manifest-only index",
-                full_name,
-                file_result.manifest_only_files,
-            )
-        else:
-            repo.status = RepoStatus.EMBEDDING
+
+            # 1. Prepare local storage path
+            local_path = Path(settings.REPO_STORAGE_DIR) / str(repo.id)
+            local_path.parent.mkdir(parents=True, exist_ok=True)
+            if local_path.exists():
+                shutil.rmtree(local_path, ignore_errors=True)
+
+            # 2. Clone the repository. depth=1 is a shallow clone: we only ever
+            #    need the latest snapshot of the code.
+            logger.info("Cloning %s into %s", repo.github_url, local_path)
+            cloned_repo = git.Repo.clone_from(repo.github_url, str(local_path), depth=1)
+
+            # 3. Extract metadata (an empty repository has no active branch)
+            try:
+                default_branch = cloned_repo.active_branch.name
+            except TypeError:
+                default_branch = None
+
+            repo.local_path = str(local_path)
+            repo.default_branch = default_branch
             db.commit()
-            embedding_result = embed_repository_chunks(str(repo.id), db)
-            if not embedding_result.complete:
-                raise RuntimeError(
-                    f"Indexing incomplete: {embedding_result.summary()}. "
-                    f"First failure: {embedding_result.errors[0]}"
+
+            # 4. Parse and chunk the files
+            repo.status = RepoStatus.PROCESSING
+            db.commit()
+            file_result = process_repository_files(str(repo.id), db)
+            if file_result.chunks == 0 and file_result.manifest_only_files == 0:
+                raise ValueError(
+                    f"No indexable code found in {full_name} "
+                    f"({file_result.files} files kept, {len(file_result.errors)} skipped)."
                 )
 
-            # 6. Only now is the repository genuinely ready
-            repo.embedded_count = embedding_result.embedded
-            repo.status = RepoStatus.COMPLETED
-            db.commit()
-            logger.info(
-                "Indexed %s: %d/%d chunks embedded",
-                full_name,
-                embedding_result.embedded,
-                embedding_result.total,
-            )
+            # 5. Generate embeddings. A docs/config-only repository has no chunks by
+            #    design; its manifest is the whole representation, so there is
+            #    nothing to embed and the embedding step is skipped rather than
+            #    reported as a failure.
+            if file_result.chunks == 0:
+                repo.embedded_count = 0
+                repo.status = RepoStatus.COMPLETED
+                db.commit()
+                logger.info(
+                    "%s: no embeddable chunks (%d manifest-only files); "
+                    "completing with manifest-only index",
+                    full_name,
+                    file_result.manifest_only_files,
+                )
+            else:
+                repo.status = RepoStatus.EMBEDDING
+                db.commit()
+                embedding_result = embed_repository_chunks(str(repo.id), db)
+                if not embedding_result.complete:
+                    raise RuntimeError(
+                        f"Indexing incomplete: {embedding_result.summary()}. "
+                        f"First failure: {embedding_result.errors[0]}"
+                    )
 
-        # 7. Build the deterministic architecture manifest. This reads the rows
-        #    just written, so it needs no extra clone, embedding, or LLM call.
-        #    A failure here must not fail an otherwise successful import.
-        try:
-            manifest_row = build_and_persist_manifest(db, repo)
-            logger.info(
-                "%s: manifest built (%d files, %d symbols)",
-                full_name,
-                manifest_row.file_count,
-                manifest_row.symbol_count,
-            )
+                # 6. Only now is the repository genuinely ready
+                repo.embedded_count = embedding_result.embedded
+                repo.status = RepoStatus.COMPLETED
+                db.commit()
+                logger.info(
+                    "Indexed %s: %d/%d chunks embedded",
+                    full_name,
+                    embedding_result.embedded,
+                    embedding_result.total,
+                )
+
+            # 7. Build the deterministic architecture manifest. This reads the rows
+            #    just written, so it needs no extra clone, embedding, or LLM call.
+            #    A failure here must not fail an otherwise successful import.
+            try:
+                manifest_row = build_and_persist_manifest(db, repo)
+                logger.info(
+                    "%s: manifest built (%d files, %d symbols)",
+                    full_name,
+                    manifest_row.file_count,
+                    manifest_row.symbol_count,
+                )
+            except Exception:
+                logger.exception("Manifest generation failed for %s", full_name)
+                db.rollback()
+
+            # 8. Build the deterministic call graph from the same rows. Like the
+            #    manifest, it is reproducible for a given index and non-fatal on
+            #    failure: chat answers fall back to plain retrieval without it.
+            try:
+                call_graph_result = build_and_persist_call_graph(db, repo)
+                logger.info(
+                    "%s: call graph built, %s",
+                    full_name,
+                    call_graph_result.summary(),
+                )
+            except Exception:
+                logger.exception("Call graph generation failed for %s", full_name)
+                db.rollback()
+
         except Exception:
-            logger.exception("Manifest generation failed for %s", full_name)
+            logger.exception("Failed to process repository %s", repo_id)
             db.rollback()
 
-        # 8. Build the deterministic call graph from the same rows. Like the
-        #    manifest, it is reproducible for a given index and non-fatal on
-        #    failure: chat answers fall back to plain retrieval without it.
-        try:
-            call_graph_result = build_and_persist_call_graph(db, repo)
-            logger.info(
-                "%s: call graph built, %s",
-                full_name,
-                call_graph_result.summary(),
-            )
-        except Exception:
-            logger.exception("Call graph generation failed for %s", full_name)
-            db.rollback()
+            # Drop any half-built vector index so it can never be queried
+            delete_repository_collection(repo_id)
 
-    except Exception:
-        logger.exception("Failed to process repository %s", repo_id)
-        db.rollback()
-
-        # Drop any half-built vector index so it can never be queried
-        delete_repository_collection(repo_id)
-
-        failed_repo = db.query(Repository).filter(Repository.id == repo_id).first()
-        if failed_repo:
-            failed_repo.status = RepoStatus.FAILED
-            failed_repo.error_message = traceback.format_exc()[-MAX_ERROR_MESSAGE_CHARS:]
-            failed_repo.embedded_count = 0
-            db.commit()
+            failed_repo = db.query(Repository).filter(Repository.id == repo_id).first()
+            if failed_repo:
+                failed_repo.status = RepoStatus.FAILED
+                failed_repo.error_message = traceback.format_exc()[-MAX_ERROR_MESSAGE_CHARS:]
+                failed_repo.embedded_count = 0
+                db.commit()
+    finally:
+        if owns_session:
+            db.close()

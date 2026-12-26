@@ -1,0 +1,14 @@
+# Replace api.example.com with your real API subdomain.
+# Caddy terminates TLS automatically (Let's Encrypt) on ports 80/443.
+api.example.com {
+    encode zstd gzip
+    reverse_proxy 127.0.0.1:8000 {
+        # Edge-controlled real client IP for CLIENT_IP_HEADER=x-real-ip.
+        # Overwrites any client-supplied X-Real-IP so rate limits cannot be spoofed.
+        header_up X-Real-IP {remote_host}
+    }
+
+    header {
+        -Server
+    }
+}

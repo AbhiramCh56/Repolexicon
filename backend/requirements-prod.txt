@@ -1,0 +1,43 @@
+# Production/runtime dependencies for the Azure 1 GB VM (no Docker).
+# Uses Gemini embeddings (no local torch/sentence-transformers) to keep memory low.
+#
+#     pip install -r requirements-prod.txt
+
+fastapi
+uvicorn[standard]
+sqlalchemy
+alembic
+psycopg2-binary
+pydantic[email]
+pydantic-settings
+
+pyjwt
+python-multipart
+bcrypt
+GitPython
+pathspec
+chromadb
+langchain
+langchain-core
+langchain-community
+langchain-chroma
+langchain-openai
+langchain-nvidia-ai-endpoints
+langchain-groq
+# Lightweight imports in rag_service/embedding_service: no [full] extra,
+# so torch and sentence-transformers are never installed.
+langchain-huggingface
+langchain-nvidia-ai-endpoints
+google-genai
+
+tree-sitter
+tree-sitter-python
+tree-sitter-javascript
+tree-sitter-typescript
+tree-sitter-go
+tree-sitter-rust
+tree-sitter-java
+tree-sitter-c
+tree-sitter-cpp
+tree-sitter-ruby
+tree-sitter-php

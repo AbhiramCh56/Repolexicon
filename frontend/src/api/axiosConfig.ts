@@ -1,7 +1,11 @@
 import axios from "axios";
 
+// Prefer an explicit API URL in deployed environments (e.g. https://api.example.com).
+// In local dev it falls back to the backend default.
+const API_ORIGIN = (import.meta.env.VITE_API_URL || "http://localhost:8000").replace(/\/$/, "");
+
 const api = axios.create({
-  baseURL: "http://localhost:8000/api/v1",
+  baseURL: `${API_ORIGIN}/api/v1`,
   withCredentials: true,
 });
 
@@ -19,7 +23,7 @@ api.interceptors.response.use(
       originalRequest._retry = true;
       try {
         const { data } = await axios.post(
-          "http://localhost:8000/api/v1/auth/refresh",
+          `${API_ORIGIN}/api/v1/auth/refresh`,
           {},
           { withCredentials: true },
         );

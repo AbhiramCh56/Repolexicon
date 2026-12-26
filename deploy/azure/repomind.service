@@ -1,0 +1,19 @@
+[Unit]
+Description=RepoLexicon API (FastAPI/uvicorn)
+After=network.target
+
+[Service]
+Type=simple
+User=repomind
+Group=repomind
+WorkingDirectory=/opt/repomind/app/backend
+EnvironmentFile=/opt/repomind/app/backend/.env
+# One worker: the in-process rate limiter is per-process memory.
+ExecStart=/opt/repomind/venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1
+Restart=always
+RestartSec=5
+# Give background indexing time to settle on shutdown.
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
