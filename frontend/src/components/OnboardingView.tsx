@@ -26,13 +26,15 @@ export default function OnboardingView({
   importing,
   userProfile,
   onLogout,
+  onConnectGithubPrivate,
 }: {
   repoUrl: string
   setRepoUrl: (value: string) => void
   onImport: () => void
   importing: boolean
-  userProfile: { email?: string } | null
+  userProfile: { email?: string; github_private_access?: boolean } | null
   onLogout: () => void
+  onConnectGithubPrivate: () => void
 }) {
   return (
     <div className="relative flex min-h-screen flex-col overflow-hidden bg-[#07070f] text-white">
@@ -124,6 +126,20 @@ export default function OnboardingView({
               Import
             </Button>
           </form>
+
+          <p className="mt-4 text-sm text-white/50">
+            {userProfile?.github_private_access ? (
+              "GitHub private repository access is connected."
+            ) : (
+              <button
+                type="button"
+                onClick={onConnectGithubPrivate}
+                className="underline-offset-4 transition-colors hover:text-white hover:underline"
+              >
+                Import a private repository? Connect GitHub with private access
+              </button>
+            )}
+          </p>
 
           {/* Where the diagram lands once a repository exists. */}
           <div className="relative mt-10 flex h-52 items-center justify-center overflow-hidden rounded-2xl border border-dashed border-white/12 bg-white/[0.02]">

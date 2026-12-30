@@ -41,8 +41,10 @@ const DOC_LINKS = [
 
 export default function LandingView({
   onGetStarted,
+  onSignIn,
 }: {
   onGetStarted: () => void
+  onSignIn: () => void
 }) {
   return (
     <div className="relative min-h-screen overflow-x-hidden bg-[#07070f] text-white">
@@ -81,12 +83,20 @@ export default function LandingView({
               Docs
             </a>
           </nav>
-          <button
-            onClick={onGetStarted}
-            className="rounded-lg bg-indigo-500 px-5 py-2.5 text-sm font-medium text-white shadow-lg shadow-indigo-500/25 transition-colors hover:bg-indigo-400"
-          >
-            Get Started
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={onSignIn}
+              className="rounded-lg px-4 py-2.5 text-sm font-medium text-white/80 transition-colors hover:bg-white/5 hover:text-white"
+            >
+              Sign in
+            </button>
+            <button
+              onClick={onGetStarted}
+              className="rounded-lg bg-indigo-500 px-5 py-2.5 text-sm font-medium text-white shadow-lg shadow-indigo-500/25 transition-colors hover:bg-indigo-400"
+            >
+              Get Started
+            </button>
+          </div>
         </div>
       </header>
 

@@ -256,6 +256,16 @@ All backend settings live in `backend/.env` and are read by `backend/app/core/co
 | `ENVIRONMENT` | `development` | `production` marks the refresh cookie `Secure` |
 | `CHAT_ENABLED` | `true` | `false` returns `503` on ask/stream routes while keeping history readable |
 
+### OAuth (Google / GitHub)
+
+| Variable | Default | Notes |
+|---|---|---|
+| `BACKEND_PUBLIC_URL` | `http://localhost:8000` | Public backend origin used for OAuth `redirect_uri` (e.g. `https://api.yourdomain.com`) |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | unset | Google OAuth Web client; provider hidden until both are set |
+| `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | unset | GitHub OAuth App; also enables GitHub private-repo clone grants when user opts in |
+
+Google redirect URI is `<BACKEND_PUBLIC_URL>/api/v1/auth/google/callback`, GitHub callback URL is `<BACKEND_PUBLIC_URL>/api/v1/auth/github/callback` (use separate GitHub OAuth Apps for dev and prod since each allows one callback URL). Publish the Google consent screen to "In production" for public sign-in. Run `alembic upgrade head` before starting the updated backend (makes `users.hashed_password` nullable and adds OAuth columns). OAuth state is in-process, so run a single backend worker.
+
 ### Rate limiting
 
 | Variable | Default | Notes |
@@ -271,6 +281,7 @@ All backend settings live in `backend/.env` and are read by `backend/app/core/co
 | `REGISTER_IP_WINDOW_SECONDS` | `3600` | Registration window |
 | `REFRESH_IP_LIMIT` | `60` | Refreshes per IP per window |
 | `REFRESH_IP_WINDOW_SECONDS` | `3600` | Refresh window |
+| `OAUTH_IP_LIMIT` / `OAUTH_IP_WINDOW_SECONDS` | `30` / `300` | OAuth start/callback requests per IP |
 | `INGEST_USER_LIMIT` | `5` | New repository imports per account per window (clone + parse + embed) |
 | `INGEST_USER_WINDOW_SECONDS` | `3600` | Import window |
 | `EMBEDDING_USER_LIMIT` | `10` | Reprocess/re-embed jobs per account per window |
@@ -377,6 +388,8 @@ All routes are prefixed with `/api/v1` except the health check. Protected routes
 | `POST` | `/auth/refresh` | Exchange the refresh cookie for a new access token |
 | `POST` | `/auth/logout` | Clear the refresh cookie |
 | `GET` | `/auth/me` | Current user profile |
+| `GET` | `/auth/{provider}/start` | Start Google/GitHub OAuth (`provider` is `google` or `github`); returns `authorization_url` and sets state cookie (`private_repos=true` on GitHub requests repo scope) |
+| `GET` | `/auth/{provider}/callback` | OAuth callback; links/creates user by verified email, sets HttpOnly refresh cookie, redirects to `FRONTEND_URL/?oauth=success` (frontend then calls `/auth/refresh`) |
 
 `/auth/register` accepts JSON (`{"email": "...", "password": "..."}`) with a password of 8–72 characters. `/auth/login` follows the OAuth2 password flow and expects **form data** (`application/x-www-form-urlencoded`) with `username` set to the email and `password` set to the password — not a JSON body. The refresh token is returned only as an HttpOnly cookie, so browser clients must send credentials with the refresh request.
 

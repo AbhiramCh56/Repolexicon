@@ -58,3 +58,22 @@ def get_current_user(
         raise HTTPException(status_code=400, detail="Inactive user")
         
     return user
+
+
+_oauth2_optional = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login", auto_error=False)
+
+
+def get_optional_user(
+    db: Session = Depends(get_db),
+    token: str | None = Depends(_oauth2_optional),
+) -> User | None:
+    """Return the Bearer-token user if present and valid, else None."""
+    if not token:
+        return None
+    try:
+        payload = decode_token(token)
+        if payload.get("type") != "access":
+            return None
+    except jwt.PyJWTError:
+        return None
+    return db.query(User).filter(User.id == payload.get("sub")).first()

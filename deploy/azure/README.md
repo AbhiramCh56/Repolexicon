@@ -109,6 +109,17 @@ ENVIRONMENT=production
 DATABASE_URL=postgresql+psycopg2://<user>:<pass>@<azure-pg-host>:5432/repomind?sslmode=require
 SECRET_KEY=<python -c "import secrets; print(secrets.token_hex(32))">
 FRONTEND_URL=https://app.yourdomain.com
+BACKEND_PUBLIC_URL=https://api.yourdomain.com
+
+# Optional OAuth sign-in (register redirect URIs in Google/GitHub consoles:
+# https://api.yourdomain.com/api/v1/auth/google/callback and .../github/callback).
+# GitHub OAuth Apps allow one callback URL each — use separate prod/dev apps.
+# Users can opt into private-repo access with GitHub; tokens are stored encrypted
+# using a key derived from SECRET_KEY (rotating SECRET_KEY invalidates them).
+GOOGLE_CLIENT_ID=
+GOOGLE_CLIENT_SECRET=
+GITHUB_CLIENT_ID=
+GITHUB_CLIENT_SECRET=
 
 # Caddy terminates TLS directly and sets X-Real-IP via header_up in Caddyfile.
 # (Do not use client-forgeable X-Forwarded-For.) If Cloudflare proxies the API
@@ -133,7 +144,8 @@ Run migrations on deploy from `backend`: `cd /opt/repomind/app/backend && PYTHON
 
 - **Do not install `sentence-transformers`/`torch` in prod** (`requirements-prod.txt`
   omits them; `EMBEDDING_BACKEND=gemini` is required). Swap is on as a safety net.
-- **One uvicorn worker**: the rate limiter is in-process/per-worker memory.
+- **One uvicorn worker**: the rate limiter and pending OAuth state are in-process/per-worker memory.
+- **Migrations before restart**: run `alembic upgrade head` after pulling new code and before `systemctl restart repomind` (new columns on `users` are required by the updated code, and `create_all` does not alter existing tables).
 - **Background indexing** now opens its own DB session (no request-scoped session leak).
 - **Disk**: monitor `/opt/repomind/app/backend/.data/{repos,chroma}`; delete a repo to
   clean up its checkout and Chroma collection.

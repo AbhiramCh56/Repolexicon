@@ -17,6 +17,7 @@ class UserResponse(BaseModel):
     id: UUID4
     email: EmailStr
     is_active: bool
+    github_private_access: bool = False
     created_at: datetime
 
     class Config:

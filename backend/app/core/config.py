@@ -46,6 +46,17 @@ class Settings(BaseSettings):
     # Refresh is called automatically, so the budget is generous.
     REFRESH_IP_LIMIT: int = 60
     REFRESH_IP_WINDOW_SECONDS: int = 3600
+    OAUTH_IP_LIMIT: int = 30
+    OAUTH_IP_WINDOW_SECONDS: int = 300
+
+    # OAuth sign-in. Public origin of this backend (used to build exact OAuth
+    # redirect URIs; behind a proxy do not rely on request.url_for scheme).
+    # Providers with both client id and secret set are offered by /health.
+    BACKEND_PUBLIC_URL: str = "http://localhost:8000"
+    GOOGLE_CLIENT_ID: str | None = None
+    GOOGLE_CLIENT_SECRET: str | None = None
+    GITHUB_CLIENT_ID: str | None = None
+    GITHUB_CLIENT_SECRET: str | None = None
     # Expensive background work is budgeted per account, not per address: the
     # cost (clone + parse + embedding API calls) follows the account, and
     # several users can legitimately share one NAT address.

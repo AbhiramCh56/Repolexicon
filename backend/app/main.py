@@ -55,4 +55,8 @@ app.include_router(chat.router, prefix="/api/v1/chat", tags=["Chat & RAG"])
 
 @app.get("/health")
 def health_check():
-    return {"status": "healthy", "chat_enabled": settings.CHAT_ENABLED}
+    return {
+        "status": "healthy",
+        "chat_enabled": settings.CHAT_ENABLED,
+        "oauth_providers": auth.configured_oauth_providers(),
+    }

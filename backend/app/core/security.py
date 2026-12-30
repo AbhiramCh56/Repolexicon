@@ -1,8 +1,21 @@
 from datetime import datetime, timedelta, timezone
+import base64
+import hashlib
 import jwt
 import bcrypt
+from cryptography.fernet import Fernet
 from typing import Union, Any
 from app.core.config import settings
+
+_token_cipher = Fernet(base64.urlsafe_b64encode(hashlib.sha256(settings.SECRET_KEY.encode()).digest()))
+
+
+def encrypt_token(value: str) -> str:
+    return _token_cipher.encrypt(value.encode()).decode()
+
+
+def decrypt_token(value: str) -> str:
+    return _token_cipher.decrypt(value.encode()).decode()
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
     # bcrypt requires bytes, so we encode the strings

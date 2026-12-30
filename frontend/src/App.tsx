@@ -1,8 +1,10 @@
 import { useRef, useState, useEffect } from "react"
+import axios from "axios"
 import { toast } from "sonner"
 import { Loader2Icon } from "lucide-react"
 
 import api from "./api/axiosConfig"
+import { startOAuth, type AuthMode } from "./lib/oauth"
 import AuthView from "./components/AuthView"
 import Sidebar from "./components/Sidebar"
 import ChatInterface from "./components/ChatInterface"
@@ -47,15 +49,23 @@ function BootScreen() {
 }
 
 export default function App() {
-  const [email, setEmail] = useState("test@example.com")
-  const [password, setPassword] = useState("password123")
-  const [message, setMessage] = useState("")
-  const [userProfile, setUserProfile] = useState(null)
-  // A stored token means we must not paint the landing page before we know
-  // whether it is still valid; hold the boot screen until the profile resolves.
-  const [checkingAuth, setCheckingAuth] = useState(() =>
-    Boolean(localStorage.getItem("access_token")),
+  const [email, setEmail] = useState("")
+  const [password, setPassword] = useState("")
+  const [message, setMessage] = useState(() =>
+    new URLSearchParams(window.location.search).get("oauth_error") || "",
   )
+  const [oauthProviders, setOauthProviders] = useState<string[]>([])
+  const [submitting, setSubmitting] = useState(false)
+  const [userProfile, setUserProfile] = useState(null)
+  // A stored token or OAuth return means we must not paint the landing page
+  // before the session resolves; hold the boot screen until profile resolves.
+  const [checkingAuth, setCheckingAuth] = useState(() => {
+    const params = new URLSearchParams(window.location.search)
+    return (
+      Boolean(localStorage.getItem("access_token")) ||
+      params.get("oauth") === "success"
+    )
+  })
 
   const [repoUrl, setRepoUrl] = useState("")
   const [repositories, setRepositories] = useState<Repo[]>([])
@@ -80,12 +90,25 @@ export default function App() {
     "architecture",
   )
 
-  // Pre-login: the marketing landing page shows first; "Get Started" reveals the
-  // sign-in form, and the auth screen can go back to the landing.
-  const [authStarted, setAuthStarted] = useState(false)
+  // Pre-login: null shows the marketing landing page; "login" / "register"
+  // show their respective auth view, mirrored in ?auth= for shareable URLs.
+  const [authMode, setAuthMode] = useState<AuthMode | null>(() => {
+    const value = new URLSearchParams(window.location.search).get("auth")
+    return value === "login" || value === "register" ? value : null
+  })
 
-  // The public health probe is the cheapest way to learn whether the backend
-  // has chat gated off, so the UI can hide it instead of failing on send.
+  const openAuth = (mode: AuthMode | null) => {
+    setAuthMode(mode)
+    setMessage("")
+    setPassword("")
+    const url = new URL(window.location.href)
+    if (mode) url.searchParams.set("auth", mode)
+    else url.searchParams.delete("auth")
+    window.history.pushState({}, "", url.pathname + url.search + url.hash)
+  }
+
+  // The public health probe tells the UI whether chat and OAuth providers are
+  // enabled, so it hides unavailable buttons instead of failing on click.
   useEffect(() => {
     fetch(`${API_ORIGIN}/health`)
       .then((res) => (res.ok ? res.json() : null))
@@ -93,13 +116,21 @@ export default function App() {
         if (data && typeof data.chat_enabled === "boolean") {
           setChatEnabled(data.chat_enabled)
         }
+        if (data && Array.isArray(data.oauth_providers)) {
+          setOauthProviders(data.oauth_providers)
+        }
       })
       .catch(() => {})
   }, [])
 
   useEffect(() => {
-    const token = localStorage.getItem("access_token")
-    if (token) handleFetchProfile()
+    const onPop = () => {
+      const value = new URLSearchParams(window.location.search).get("auth")
+      setAuthMode(value === "login" || value === "register" ? value : null)
+      setMessage("")
+    }
+    window.addEventListener("popstate", onPop)
+    return () => window.removeEventListener("popstate", onPop)
   }, [])
 
   // Load persisted chat history for the selected repository
@@ -150,18 +181,20 @@ export default function App() {
   }, [repositories, userProfile])
 
   const handleRegister = async () => {
+    if (submitting) return
+    setSubmitting(true)
     try {
       await api.post("/auth/register", { email, password })
-      setMessage("Registered successfully! Logging you in...")
-      handleLogin()
+      setSubmitting(false)
+      await handleLogin()
     } catch (err: any) {
-      setMessage(
-        `Registration Error: ${err.response?.data?.detail || err.message}`,
-      )
+      setMessage(err.response?.data?.detail || err.message)
+      setSubmitting(false)
     }
   }
 
   const handleLogin = async () => {
+    setSubmitting(true)
     try {
       const params = new URLSearchParams()
       params.append("username", email)
@@ -169,9 +202,11 @@ export default function App() {
       const res = await api.post("/auth/login", params)
       localStorage.setItem("access_token", res.data.access_token)
       setMessage("")
-      handleFetchProfile()
+      await handleFetchProfile()
     } catch (err: any) {
-      setMessage(`Login Error: ${err.response?.data?.detail || err.message}`)
+      setMessage(err.response?.data?.detail || err.message)
+    } finally {
+      setSubmitting(false)
     }
   }
 
@@ -230,6 +265,46 @@ export default function App() {
       setReposLoaded(true)
     }
   }
+
+  // Initial session resolution: finish OAuth cookie handoff or restore token.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search)
+    if (params.get("oauth") === "success") {
+      const connected = params.get("connected")
+      window.history.replaceState({}, "", window.location.pathname)
+      // Raw axios bypasses the api 401 interceptor so a failed handoff cannot loop reloads.
+      axios
+        .post<{ access_token: string }>(
+          `${API_ORIGIN}/api/v1/auth/refresh`,
+          {},
+          { withCredentials: true },
+        )
+        .then((res) => {
+          localStorage.setItem("access_token", res.data.access_token)
+          return api.get("/auth/me")
+        })
+        .then((profile) => {
+          setUserProfile(profile.data)
+          setCheckingAuth(false)
+          handleFetchRepos()
+          if (connected === "github") {
+            toast.success("GitHub connected for private repositories.")
+          }
+        })
+        .catch(() => {
+          setCheckingAuth(false)
+          setAuthMode("login")
+          window.history.replaceState({}, "", `${window.location.pathname}?auth=login`)
+          setMessage("Sign-in could not be completed. Please try again.")
+        })
+      return
+    }
+    if (params.has("oauth_error")) {
+      window.history.replaceState({}, "", `${window.location.pathname}?auth=login`)
+    }
+    const token = localStorage.getItem("access_token")
+    if (token) handleFetchProfile()
+  }, [])
 
   const handleAddRepo = async () => {
     if (!repoUrl.trim() || isAddingRepo) return
@@ -392,19 +467,27 @@ export default function App() {
   }
 
   if (!userProfile) {
-    if (!authStarted) {
-      return <LandingView onGetStarted={() => setAuthStarted(true)} />
+    if (!authMode) {
+      return (
+        <LandingView
+          onGetStarted={() => openAuth("register")}
+          onSignIn={() => openAuth("login")}
+        />
+      )
     }
     return (
       <AuthView
+        mode={authMode}
+        onModeChange={openAuth}
         email={email}
         setEmail={setEmail}
         password={password}
         setPassword={setPassword}
-        handleLogin={handleLogin}
-        handleRegister={handleRegister}
+        onSubmit={authMode === "login" ? handleLogin : handleRegister}
+        submitting={submitting}
         message={message}
-        onBack={() => setAuthStarted(false)}
+        oauthProviders={oauthProviders}
+        onBack={() => openAuth(null)}
       />
     )
   }
@@ -425,6 +508,7 @@ export default function App() {
         importing={isAddingRepo}
         userProfile={userProfile}
         onLogout={handleLogout}
+        onConnectGithubPrivate={() => startOAuth("github", true)}
       />
     )
   }
@@ -442,6 +526,7 @@ export default function App() {
         handleReprocessRepo={handleReprocessRepo}
         handleRequestDelete={setRepoToDelete}
         handleLogout={handleLogout}
+        onConnectGithubPrivate={() => startOAuth("github", true)}
       />
 
       <Tabs

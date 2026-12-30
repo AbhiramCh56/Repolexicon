@@ -1,5 +1,7 @@
 import logging
+import os
 import shutil
+import tempfile
 import traceback
 from pathlib import Path
 from urllib.parse import urlparse
@@ -8,8 +10,10 @@ import git
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.core.security import decrypt_token
 from app.db.session import SessionLocal
 from app.models.repository import Repository, RepoStatus
+from app.models.user import User
 from app.services.embedding_service import (
     delete_repository_collection,
     embed_repository_chunks,
@@ -54,6 +58,30 @@ def cleanup_repository_artifacts(repo: Repository) -> None:
             logger.info("Removed checkout %s", local_path)
 
 
+def _clone_repo(repo_url: str, local_path: Path, token: str | None = None):
+    """Clone via GitPython; supply GitHub tokens through GIT_ASKPASS, never the URL.
+
+    Keeping the token out of the URL/command avoids leaking it into .git/config,
+    GitCommandError text, and repo.error_message.
+    """
+    if not token or urlparse(repo_url).hostname not in ("github.com", "www.github.com"):
+        return git.Repo.clone_from(
+            repo_url, str(local_path), depth=1, env={"GIT_TERMINAL_PROMPT": "0"}
+        )
+
+    askpass_dir = tempfile.mkdtemp(prefix="gh-askpass-")
+    try:
+        askpass = Path(askpass_dir) / "askpass.sh"
+        askpass.write_text(
+            '#!/bin/sh\ncase "$1" in *Username*) echo x-access-token ;; *) printf "%s" "$GH_TOKEN" ;; esac\n'
+        )
+        askpass.chmod(0o700)
+        env = {"GIT_ASKPASS": str(askpass), "GIT_TERMINAL_PROMPT": "0", "GH_TOKEN": token}
+        return git.Repo.clone_from(repo_url, str(local_path), depth=1, env=env)
+    finally:
+        shutil.rmtree(askpass_dir, ignore_errors=True)
+
+
 def process_repository_background_task(repo_id: str, db: Session | None = None):
     """
     Clones the repo, indexes it, and records honest progress/failure state.
@@ -71,6 +99,13 @@ def process_repository_background_task(repo_id: str, db: Session | None = None):
             return
 
         full_name = repo.full_name
+        token: str | None = None
+        owner = db.query(User).filter(User.id == repo.owner_id).first()
+        if owner and getattr(owner, "github_private_access", False) and getattr(owner, "github_token_encrypted", None):
+            try:
+                token = decrypt_token(owner.github_token_encrypted)
+            except Exception:
+                logger.warning("Could not decrypt GitHub token for user %s", repo.owner_id)
 
         try:
             repo.status = RepoStatus.CLONING
@@ -88,7 +123,7 @@ def process_repository_background_task(repo_id: str, db: Session | None = None):
             # 2. Clone the repository. depth=1 is a shallow clone: we only ever
             #    need the latest snapshot of the code.
             logger.info("Cloning %s into %s", repo.github_url, local_path)
-            cloned_repo = git.Repo.clone_from(repo.github_url, str(local_path), depth=1)
+            cloned_repo = _clone_repo(repo.github_url, local_path, token)
 
             # 3. Extract metadata (an empty repository has no active branch)
             try:
@@ -184,7 +219,8 @@ def process_repository_background_task(repo_id: str, db: Session | None = None):
             failed_repo = db.query(Repository).filter(Repository.id == repo_id).first()
             if failed_repo:
                 failed_repo.status = RepoStatus.FAILED
-                failed_repo.error_message = traceback.format_exc()[-MAX_ERROR_MESSAGE_CHARS:]
+                error_text = traceback.format_exc()[-MAX_ERROR_MESSAGE_CHARS:]
+                failed_repo.error_message = error_text.replace(token, "***") if token else error_text
                 failed_repo.embedded_count = 0
                 db.commit()
     finally:

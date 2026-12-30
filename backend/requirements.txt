@@ -34,3 +34,7 @@ tree-sitter-c
 tree-sitter-cpp
 tree-sitter-ruby
 tree-sitter-php
+
+# OAuth token exchange and GitHub token encryption
+httpx
+cryptography

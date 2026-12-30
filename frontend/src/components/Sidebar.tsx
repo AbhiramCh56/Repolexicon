@@ -29,7 +29,7 @@ import {
 import { embeddingPercent, type Repo } from "../lib/repos"
 
 type SidebarProps = {
-  userProfile: { email?: string } | null
+  userProfile: { email?: string; github_private_access?: boolean } | null
   repositories: Repo[]
   selectedRepoId: string
   onSelectRepo: (id: string) => void
@@ -39,6 +39,7 @@ type SidebarProps = {
   handleReprocessRepo: (id: string | number) => void
   handleRequestDelete: (repo: Repo) => void
   handleLogout: () => void
+  onConnectGithubPrivate: () => void
 }
 
 export default function Sidebar({
@@ -52,6 +53,7 @@ export default function Sidebar({
   handleReprocessRepo,
   handleRequestDelete,
   handleLogout,
+  onConnectGithubPrivate,
 }: SidebarProps) {
   return (
     <aside className="flex w-80 flex-shrink-0 flex-col border-r bg-sidebar text-sidebar-foreground">
@@ -94,6 +96,19 @@ export default function Sidebar({
           <PlusIcon />
           Add to workspace
         </Button>
+        {userProfile?.github_private_access ? (
+          <p className="text-xs text-muted-foreground">
+            GitHub private repo access connected
+          </p>
+        ) : (
+          <button
+            type="button"
+            onClick={onConnectGithubPrivate}
+            className="text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+          >
+            Private repository? Connect GitHub
+          </button>
+        )}
       </div>
 
       <Separator />
