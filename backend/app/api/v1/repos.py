@@ -444,7 +444,6 @@ def delete_repository(
 @router.post("/{repo_id}/reprocess", response_model=RepositoryResponse)
 def reprocess_repository(
     repo_id: str,
-    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
     _rate_limit: None = Depends(_embedding_user_guard),
@@ -458,6 +457,6 @@ def reprocess_repository(
     repo.embedded_count = 0
     db.commit()
 
-    # The background task opens its own DB session; do not pass a request-scoped session.
-    background_tasks.add_task(process_repository_background_task, str(repo.id))
+    # The background job opens its own DB session; do not pass a request-scoped session.
+    _import_executor.submit(process_repository_background_task, str(repo.id))
     return _serialize_repository(repo, db)
