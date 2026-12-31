@@ -3,6 +3,7 @@ import math
 import re
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -30,6 +31,12 @@ _chroma_client = None
 # token estimate keeps a request comfortably below the per-request limit.
 _GEMINI_MAX_BATCH_ITEMS = 100
 _GEMINI_MAX_BATCH_TOKENS = 20_000
+
+# Free-tier Gemini quotas are shared per project. We stay below the published
+# 100 items/min and 30K tokens/min limits so concurrent imports do not burst.
+_GEMINI_WINDOW_SECONDS = 60.0
+_GEMINI_RPM_LIMIT_ITEMS = 80
+_GEMINI_TPM_LIMIT = 24_000
 
 # Rate-limited requests get a handful of slow retries with exponential backoff.
 # Non-transient failures still get one quick retry, matching the previous
@@ -65,17 +72,26 @@ def _retry_delay_seconds(exc: Exception, attempt: int) -> float:
     Delay before the next retry.
 
     Gemini reports a server-side ``retryDelay`` (and a human-readable "Please
-    retry in Ns"). Honouring it avoids retrying before the rate-limit window
+    retry in Ns/ms"). Honouring it avoids retrying before the rate-limit window
     has actually reset. Otherwise fall back to capped exponential backoff.
     """
     message = str(exc)
-    match = re.search(r"retryDelay['\"]?\s*[:=]\s*['\"]?(\d+(?:\.\d+)?)s", message)
-    if not match:
-        match = re.search(r"Please retry in (\d+(?:\.\d+)?)s", message)
-
-    if match:
+    patterns = [
+        r"retryDelay['\"]?\s*[:=]\s*['\"]?(\d+(?:\.\d+)?)(ms|s)",
+        r"Please retry in (\d+(?:\.\d+)?)(ms|s)",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, message, flags=re.IGNORECASE)
+        if not match:
+            continue
+        value = float(match.group(1))
+        unit = match.group(2).lower()
+        seconds = value / 1000.0 if unit == "ms" else value
+        # Ignore unusable zero delays (seen as retryDelay 0s alongside ms text).
+        if seconds <= 0:
+            continue
         # Small cushion so the reset has definitely landed.
-        return min(float(match.group(1)) + 1.0, _RETRY_MAX_SECONDS)
+        return min(seconds + 1.0, _RETRY_MAX_SECONDS)
 
     return min(_RETRY_BASE_SECONDS * (2 ** (attempt - 1)), _RETRY_MAX_SECONDS)
 
@@ -91,6 +107,11 @@ def _normalize_embedding(vector: list[float]) -> list[float]:
 def _estimate_tokens(text: str) -> int:
     """Conservative token estimate (roughly four characters per token)."""
     return max(1, len(text) // 4)
+
+
+def _estimate_tokens_for_limit(text: str) -> int:
+    """Conservative token estimate for Gemini free-tier pacing (code is denser)."""
+    return max(1, len(text) // 3)
 
 
 def _gemini_batches(texts: list[str]) -> list[list[str]]:
@@ -116,6 +137,61 @@ def _gemini_batches(texts: list[str]) -> list[list[str]]:
     return batches
 
 
+class _GeminiRateLimiter:
+    """
+    Process-wide sliding-window limiter for Gemini free-tier quotas.
+
+    Gemini free tier counts embedded input items toward a 100/min RPM cap and
+    also enforces a 30K/min TPM cap. Limits are shared per Google project, so we
+    pace conservatively across concurrent import jobs in this process.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_items: int = _GEMINI_RPM_LIMIT_ITEMS,
+        max_tokens: int = _GEMINI_TPM_LIMIT,
+        window_seconds: float = _GEMINI_WINDOW_SECONDS,
+    ) -> None:
+        self.max_items = max(1, int(max_items))
+        self.max_tokens = max(1, int(max_tokens))
+        self.window_seconds = float(window_seconds)
+        self._events: deque[tuple[float, int, int]] = deque()
+        self._lock = threading.Lock()
+
+    def _prune(self, now: float) -> None:
+        cutoff = now - self.window_seconds
+        while self._events and self._events[0][0] <= cutoff:
+            self._events.popleft()
+
+    def _totals(self) -> tuple[int, int]:
+        items = sum(event[1] for event in self._events)
+        tokens = sum(event[2] for event in self._events)
+        return items, tokens
+
+    def acquire(self, item_count: int, token_count: int) -> None:
+        items = max(0, int(item_count))
+        tokens = max(0, int(token_count))
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                self._prune(now)
+                used_items, used_tokens = self._totals()
+                fits_items = used_items + items <= self.max_items or not self._events
+                fits_tokens = used_tokens + tokens <= self.max_tokens or not self._events
+                if fits_items and fits_tokens:
+                    self._events.append((now, items, tokens))
+                    return
+
+                # Wait until the oldest event leaves the window; then re-check.
+                oldest = self._events[0][0]
+                wait_for = max(0.05, (oldest + self.window_seconds) - now)
+            time.sleep(min(wait_for, 5.0))
+
+
+_gemini_rate_limiter = _GeminiRateLimiter()
+
+
 class _GeminiEmbeddings(Embeddings):
     """
     Gemini embeddings with batching, task formatting and normalization.
@@ -124,6 +200,8 @@ class _GeminiEmbeddings(Embeddings):
     text instead. Wrapping every input in its own ``Content`` is what makes the
     API return one vector per chunk rather than aggregating them.
     """
+
+    retries_internally = True
 
     def __init__(
         self,
@@ -134,7 +212,18 @@ class _GeminiEmbeddings(Embeddings):
     ) -> None:
         self.model = model
         self.output_dimensionality = output_dimensionality
-        self._client = genai.Client(api_key=api_key)
+        http_options = None
+        try:
+            http_options = types.HttpOptions(
+                retry_options=types.HttpRetryOptions(attempts=1)
+            )
+        except Exception:
+            # Keep compatibility if the installed google-genai version differs.
+            http_options = None
+        if http_options is not None:
+            self._client = genai.Client(api_key=api_key, http_options=http_options)
+        else:
+            self._client = genai.Client(api_key=api_key)
         self._uses_instruction_prefix = "embedding-2" in model
 
     def _config(self, task_type: str) -> types.EmbedContentConfig:
@@ -142,6 +231,15 @@ class _GeminiEmbeddings(Embeddings):
         if not self._uses_instruction_prefix:
             values["task_type"] = task_type
         return types.EmbedContentConfig(**values)
+
+    def _embed_batch_once(self, batch: list[str], config: types.EmbedContentConfig):
+        token_estimate = sum(_estimate_tokens_for_limit(text) for text in batch)
+        _gemini_rate_limiter.acquire(len(batch), token_estimate)
+        return self._client.models.embed_content(
+            model=self.model,
+            contents=[types.Content(parts=[types.Part(text=text)]) for text in batch],
+            config=config,
+        )
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         if not texts:
@@ -157,15 +255,39 @@ class _GeminiEmbeddings(Embeddings):
         vectors: list[list[float]] = []
 
         for batch in _gemini_batches(prepared):
-            result = self._client.models.embed_content(
-                model=self.model,
-                contents=[types.Content(parts=[types.Part(text=text)]) for text in batch],
-                config=config,
-            )
-            vectors.extend(
-                _normalize_embedding(list(embedding.values))
-                for embedding in result.embeddings
-            )
+            attempt = 1
+            while True:
+                try:
+                    result = self._embed_batch_once(batch, config)
+                except Exception as exc:
+                    retryable = _is_retryable_error(exc)
+                    max_attempts = _RETRYABLE_ATTEMPTS if retryable else _NON_RETRYABLE_ATTEMPTS
+                    if attempt < max_attempts:
+                        delay = _retry_delay_seconds(exc, attempt) if retryable else 0.0
+                        logger.warning(
+                            "Gemini embed sub-batch failed (attempt %s/%s, %s items), retrying in %.1fs: %s",
+                            attempt,
+                            max_attempts,
+                            len(batch),
+                            delay,
+                            exc,
+                        )
+                        if delay:
+                            time.sleep(delay)
+                        attempt += 1
+                        continue
+                    raise
+
+                embeddings = list(getattr(result, "embeddings", None) or [])
+                if len(embeddings) != len(batch):
+                    raise ValueError(
+                        f"Gemini returned {len(embeddings)} embeddings for {len(batch)} inputs"
+                    )
+                vectors.extend(
+                    _normalize_embedding(list(embedding.values))
+                    for embedding in embeddings
+                )
+                break
 
         return vectors
 
@@ -175,12 +297,35 @@ class _GeminiEmbeddings(Embeddings):
             if self._uses_instruction_prefix
             else text
         )
-        result = self._client.models.embed_content(
-            model=self.model,
-            contents=prepared,
-            config=self._config("CODE_RETRIEVAL_QUERY"),
-        )
-        return _normalize_embedding(list(result.embeddings[0].values))
+        config = self._config("CODE_RETRIEVAL_QUERY")
+        attempt = 1
+        while True:
+            try:
+                token_estimate = _estimate_tokens_for_limit(prepared)
+                _gemini_rate_limiter.acquire(1, token_estimate)
+                result = self._client.models.embed_content(
+                    model=self.model,
+                    contents=prepared,
+                    config=config,
+                )
+                return _normalize_embedding(list(result.embeddings[0].values))
+            except Exception as exc:
+                retryable = _is_retryable_error(exc)
+                max_attempts = _RETRYABLE_ATTEMPTS if retryable else _NON_RETRYABLE_ATTEMPTS
+                if attempt < max_attempts:
+                    delay = _retry_delay_seconds(exc, attempt) if retryable else 0.0
+                    logger.warning(
+                        "Gemini query embed failed (attempt %s/%s), retrying in %.1fs: %s",
+                        attempt,
+                        max_attempts,
+                        delay,
+                        exc,
+                    )
+                    if delay:
+                        time.sleep(delay)
+                    attempt += 1
+                    continue
+                raise
 
 
 def _build_embedding_function() -> Embeddings:
@@ -390,10 +535,51 @@ def embed_repository_chunks(repo_id: str, db: Session) -> EmbeddingResult:
     for index in range(0, total, batch_size):
         batch_docs = documents[index : index + batch_size]
         batch_number = index // batch_size + 1
+        batch_embeddings = None
+        embed_attempt = 1
+        while True:
+            try:
+                # Gemini sub-batches are paced/retried inside embed_documents so we
+                # never resend a sub-batch that already succeeded.
+                batch_embeddings = embedding_function.embed_documents(batch_docs)
+                break
+            except Exception as exc:
+                retryable = _is_retryable_error(exc)
+                max_attempts = _RETRYABLE_ATTEMPTS if retryable else _NON_RETRYABLE_ATTEMPTS
+                # Embedding backends that already retry internally (Gemini) should
+                # not be retried again at this outer batch level.
+                if getattr(embedding_function, "retries_internally", False):
+                    max_attempts = 1
+                if embed_attempt < max_attempts:
+                    delay = _retry_delay_seconds(exc, embed_attempt) if retryable else 0.0
+                    logger.warning(
+                        "Batch %s/%s embedding failed (attempt %s/%s), retrying in %.1fs: %s",
+                        batch_number,
+                        total_batches,
+                        embed_attempt,
+                        max_attempts,
+                        delay,
+                        exc,
+                    )
+                    if delay:
+                        time.sleep(delay)
+                    embed_attempt += 1
+                    continue
+                logger.error(
+                    "Batch %s/%s failed during embedding: %s",
+                    batch_number,
+                    total_batches,
+                    exc,
+                )
+                errors.append(f"batch {batch_number}/{total_batches}: {exc}")
+                batch_embeddings = None
+                break
+        if batch_embeddings is None:
+            continue
+
         attempt = 1
         while True:
             try:
-                batch_embeddings = embedding_function.embed_documents(batch_docs)
                 collection.add(
                     documents=batch_docs,
                     embeddings=batch_embeddings,
@@ -402,15 +588,11 @@ def embed_repository_chunks(repo_id: str, db: Session) -> EmbeddingResult:
                 )
             except Exception as exc:
                 retryable = _is_retryable_error(exc)
-                max_attempts = (
-                    _RETRYABLE_ATTEMPTS if retryable else _NON_RETRYABLE_ATTEMPTS
-                )
+                max_attempts = _RETRYABLE_ATTEMPTS if retryable else _NON_RETRYABLE_ATTEMPTS
                 if attempt < max_attempts:
-                    delay = (
-                        _retry_delay_seconds(exc, attempt) if retryable else 0.0
-                    )
+                    delay = _retry_delay_seconds(exc, attempt) if retryable else 0.0
                     logger.warning(
-                        "Batch %s/%s failed (attempt %s/%s), retrying in %.1fs: %s",
+                        "Batch %s/%s Chroma write failed (attempt %s/%s), retrying in %.1fs: %s",
                         batch_number,
                         total_batches,
                         attempt,
@@ -431,6 +613,7 @@ def embed_repository_chunks(repo_id: str, db: Session) -> EmbeddingResult:
                 )
                 errors.append(f"batch {batch_number}/{total_batches}: {exc}")
                 break
+
             embedded += len(batch_docs)
             # Commit progress per batch so the API can report an honest
             # "embedded N of M" while the import is still running. This is what
