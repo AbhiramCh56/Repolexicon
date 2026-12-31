@@ -1,4 +1,6 @@
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, status
+from concurrent.futures import ThreadPoolExecutor
+
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 from typing import List
@@ -39,6 +41,11 @@ from app.services.github_service import (
 from app.services.call_graph_service import RESOLUTION_UNRESOLVED
 
 router = APIRouter()
+
+# Allow a small number of imports to run concurrently (clone/parse can overlap).
+# Gemini embedding is still globally paced in embedding_service to respect the
+# free-tier RPM/TPM budget across concurrent jobs.
+_import_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="repo-import")
 
 # Resource-heavy routes are budgeted per account so one user cannot queue
 # unbounded clones and embedding API calls. Scopes keep imports and re-embeds
@@ -114,7 +121,6 @@ def _get_owned_repository(repo_id: str, db: Session, current_user: User) -> Repo
 @router.post("/", response_model=RepositoryResponse, status_code=status.HTTP_202_ACCEPTED)
 def create_repository(
     repo_in: RepositoryCreate,
-    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
     _rate_limit: None = Depends(_ingest_user_guard),
@@ -146,8 +152,10 @@ def create_repository(
     db.commit()
     db.refresh(db_repo)
 
-    # The background task opens its own DB session; do not pass a request-scoped session.
-    background_tasks.add_task(process_repository_background_task, str(db_repo.id))
+    # The background job opens its own DB session; do not pass a request-scoped session.
+    # A small thread pool lets clone/parse overlap for concurrent imports while
+    # embedding remains globally rate-limited in embedding_service.
+    _import_executor.submit(process_repository_background_task, str(db_repo.id))
     return _serialize_repository(db_repo, db)
 
 

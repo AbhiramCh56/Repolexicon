@@ -58,6 +58,11 @@ class FakeGeminiClient:
 
 
 class GeminiEmbeddingsTest(unittest.TestCase):
+    def setUp(self):
+        embedding_service._gemini_rate_limiter = embedding_service._GeminiRateLimiter(
+            max_items=1000, max_tokens=1_000_000, window_seconds=60.0
+        )
+
     def _make(self, model):
         client = FakeGeminiClient()
         with mock.patch.object(
@@ -120,6 +125,65 @@ class GeminiEmbeddingsTest(unittest.TestCase):
         batches = embedding_service._gemini_batches(["chunk"] * 101)
 
         self.assertEqual([len(batch) for batch in batches], [100, 1])
+
+    def test_retry_delay_parses_milliseconds(self):
+        exc = Exception(
+            "429 RESOURCE_EXHAUSTED. Please retry in 965.059256ms. "
+            "quotaMetric: generativelanguage.googleapis.com/embed_content_free_tier_requests"
+        )
+        self.assertAlmostEqual(embedding_service._retry_delay_seconds(exc, 1), 1.965059256, places=3)
+
+    def test_retry_delay_ignores_zero_retry_delay_and_uses_human_delay(self):
+        exc = Exception(
+            "429 RESOURCE_EXHAUSTED. Please retry in 59.09293191s. "
+            "violations: [{'quotaMetric': '...embed_content_free_tier_requests', "
+            "'quotaValue': '100'}], 'retryDelay': '0s'}"
+        )
+        # Capped at _RETRY_MAX_SECONDS (60s) with a 1s safety cushion applied before cap.
+        self.assertAlmostEqual(embedding_service._retry_delay_seconds(exc, 1), 60.0, places=3)
+
+    def test_embed_documents_retries_only_failed_sub_batch(self):
+        embedder, client = self._make("gemini-embedding-2")
+        calls = {"count": 0}
+        real = client.models.embed_content
+
+        def flaky(*, model, contents, config):
+            calls["count"] += 1
+            # Fail the second sub-batch once.
+            if calls["count"] == 2:
+                raise Exception(
+                    "429 RESOURCE_EXHAUSTED. Please retry in 1ms. "
+                    "quotaMetric: generativelanguage.googleapis.com/embed_content_free_tier_requests"
+                )
+            return real(model=model, contents=contents, config=config)
+
+        client.models.embed_content = flaky
+        with mock.patch.object(embedding_service.time, "sleep") as sleep:
+            vectors = embedder.embed_documents(["a"] * 101)
+
+        self.assertEqual(len(vectors), 101)
+        # 100-item batch + failed 1-item batch + retried 1-item batch = 3 calls.
+        self.assertEqual(calls["count"], 3)
+        sleep.assert_called()
+
+    def test_embed_documents_disables_sdk_auto_retries_when_available(self):
+        client = FakeGeminiClient()
+        captured = {}
+
+        def fake_client(*, api_key, http_options=None):
+            captured["api_key"] = api_key
+            captured["http_options"] = http_options
+            return client
+
+        with mock.patch.object(embedding_service.genai, "Client", side_effect=fake_client):
+            embedding_service._GeminiEmbeddings(
+                model="gemini-embedding-2",
+                api_key="test-key",
+                output_dimensionality=2,
+            )
+
+        self.assertEqual(captured["api_key"], "test-key")
+        self.assertIsNotNone(captured.get("http_options"))
 
 
 class EmbeddingBackendTest(unittest.TestCase):
